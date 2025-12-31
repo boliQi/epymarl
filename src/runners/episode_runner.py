@@ -1,10 +1,11 @@
 from functools import partial
-
+import os
 import numpy as np
-
+import sys
 from components.episode_buffer import EpisodeBatch
 from envs import REGISTRY as env_REGISTRY
 from envs import register_smac, register_smacv2
+from role_assign.role_manager import RoleManager
 
 
 class EpisodeRunner:
@@ -27,8 +28,31 @@ class EpisodeRunner:
             reward_scalarisation=self.args.reward_scalarisation,
         )
         self.episode_limit = self.env.episode_limit
-        self.t = 0
 
+        self.env_info = self.env.get_env_info()
+
+        self.role_manager = None
+
+        if RoleManager and getattr(args, "use_llm_role", False):
+            n_agents = self.env_info["n_agents"]
+            # 现在可以安全获取 n_enemies
+            n_enemies = self.env_info.get("n_enemies", n_agents)
+            
+            log_file = "llm_interaction_log.jsonl"
+            if hasattr(args, "local_results_path"):
+                log_file = os.path.join(args.local_results_path, log_file)
+
+            self.role_manager = RoleManager(
+                n_agents=n_agents,
+                n_enemies=n_enemies,
+                update_interval=getattr(args, "role_update_interval", 50),
+                api_key=getattr(args, "llm_api_key", None),
+                encoding_dim=getattr(args, "role_encoding_dim", 4),
+                log_file=log_file
+            )
+            # print(f"[EpisodeRunner] RoleManager initialized: n_agents={n_agents}, interval={getattr(args, 'role_update_interval', 50)}", flush=True)  
+
+        self.t = 0
         self.t_env = 0
 
         self.train_returns = []
@@ -38,7 +62,7 @@ class EpisodeRunner:
 
         # Log the first run
         self.log_train_stats_t = -1000000
-
+    
     def setup(self, scheme, groups, preprocess, mac):
         self.new_batch = partial(
             EpisodeBatch,
@@ -63,10 +87,34 @@ class EpisodeRunner:
     def reset(self):
         self.batch = self.new_batch()
         self.env.reset()
+        pre_transition_data = {"state": [], "avail_actions": [], "obs": []}
+        
+        state = self.env.get_state()
+        avail_actions = self.env.get_avail_actions()
+        obs = self.env.get_obs()
+
+        pre_transition_data["state"].append(state)
+        pre_transition_data["avail_actions"].append(avail_actions)
+
+        # === 处理初始观测 (t=0) ===
+        if self.role_manager:
+            # 传入 env_id=0（单环境）
+            self.role_manager.update_roles(0, obs_list=obs, global_state=state, env_id=0)
+            encodings = self.role_manager.get_all_encodings(env_id=0)
+            obs = [np.concatenate([o, e]) for o, e in zip(obs, encodings)]
+            # 更新 rolemanager 的状态
+            self.role_manager.env_last_update_step[0] = 0  # Force role update at first step
+
+        pre_transition_data["obs"].append(obs)
+
+        self.batch.update(pre_transition_data, ts=0)
         self.t = 0
+        self.env_steps_this_run = 0  # === [新增] 初始化步数计数 ===
 
     def run(self, test_mode=False):
         self.reset()
+        # print(f"[DEBUG] Episode started. t_env={self.t_env}, test_mode={test_mode}", flush=True)  # 添加 test_mode
+        # print(f"[DEBUG] Episode started. t_env={self.t_env}", flush=True)
 
         terminated = False
         if self.args.common_reward:
@@ -76,10 +124,21 @@ class EpisodeRunner:
         self.mac.init_hidden(batch_size=self.batch_size)
 
         while not terminated:
+           # === 获取当前状态和观测 ===
+            state = self.env.get_state()
+            avail_actions = self.env.get_avail_actions()
+            obs = self.env.get_obs()
+
+            # === 拼接角色编码（与 reset 保持一致）===
+            if self.role_manager:
+                self.role_manager.update_roles(self.t, obs_list=obs, global_state=state, env_id=0)
+                encodings = self.role_manager.get_all_encodings(env_id=0)
+                obs = [np.concatenate([o, e]) for o, e in zip(obs, encodings)]
+
             pre_transition_data = {
-                "state": [self.env.get_state()],
-                "avail_actions": [self.env.get_avail_actions()],
-                "obs": [self.env.get_obs()],
+                "state": [state],
+                "avail_actions": [avail_actions],
+                "obs": [obs],  # 已拼接角色编码
             }
 
             self.batch.update(pre_transition_data, ts=self.t)
@@ -92,9 +151,17 @@ class EpisodeRunner:
 
             _, reward, terminated, truncated, env_info = self.env.step(actions[0])
             terminated = terminated or truncated
+
+            # === [调试] 打印 episode 进度 ===
+            # if self.t % 20 == 0:
+            #     print(f"[DEBUG] Episode step {self.t}, terminated={terminated}, truncated={truncated}", flush=True)
+
             if test_mode and self.args.render:
                 self.env.render()
             episode_return += reward
+
+            if not test_mode:
+                self.env_steps_this_run += 1  # === [新增] 计数环境步数 ===
 
             post_transition_data = {
                 "actions": actions,
@@ -109,10 +176,24 @@ class EpisodeRunner:
 
             self.t += 1
 
+            if self.t > self.episode_limit + 10:
+                print(f"[ERROR] Episode exceeded limit! t={self.t}, limit={self.episode_limit}", flush=True)
+                break
+        
+        # print(f"[DEBUG] Episode ended at step {self.t}, terminated={terminated}", flush=True)
+        # === last_data 也需要拼接 ===
+        state = self.env.get_state()
+        avail_actions = self.env.get_avail_actions()
+        obs = self.env.get_obs()
+
+        if self.role_manager:
+            encodings = self.role_manager.get_all_encodings(env_id=0)
+            obs = [np.concatenate([o, e]) for o, e in zip(obs, encodings)]
+
         last_data = {
-            "state": [self.env.get_state()],
-            "avail_actions": [self.env.get_avail_actions()],
-            "obs": [self.env.get_obs()],
+            "state": [state],
+            "avail_actions": [avail_actions],
+            "obs": [obs],
         }
         if test_mode and self.args.render:
             print(f"Episode return: {episode_return}")
@@ -137,7 +218,12 @@ class EpisodeRunner:
         cur_stats["ep_length"] = self.t + cur_stats.get("ep_length", 0)
 
         if not test_mode:
+            print(f"[*] Episode done. t_env updated to {self.t_env}", flush=True)
             self.t_env += self.t
+            if self.role_manager:
+                self.role_manager.env_step = self.t_env
+                # print(f"[*] rolemanager. t_env updated to {self.t_env}", flush=True)
+        # =====================================================
 
         cur_returns.append(episode_return)
 

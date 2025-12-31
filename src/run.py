@@ -105,10 +105,22 @@ def run_sequential(args, logger):
     args.n_actions = env_info["n_actions"]
     args.state_shape = env_info["state_shape"]
 
-    # Default/Base scheme
+    # === [核心修改] 统一计算 Obs 维度 ===
+    obs_shape = env_info["obs_shape"]
+    
+    # 检查是否开启 LLM Role
+    if getattr(args, "use_llm_role", False):
+        # 获取角色维度 (优先从 args 获取，或者硬编码，或者实例化一个临时 Manager 获取)
+        role_dim = getattr(args, "role_encoding_dim", 4)
+        obs_shape += role_dim
+        # 打印日志确保修改生效
+        logger.console_logger.info(f"LLM Role Enabled: Augmenting obs_shape from {env_info['obs_shape']} to {obs_shape}")
+    # ==================================
+
+    # # Default/Base scheme
     scheme = {
         "state": {"vshape": env_info["state_shape"]},
-        "obs": {"vshape": env_info["obs_shape"], "group": "agents"},
+        "obs": {"vshape": obs_shape, "group": "agents"},
         "actions": {"vshape": (1,), "group": "agents", "dtype": th.long},
         "avail_actions": {
             "vshape": (env_info["n_actions"],),

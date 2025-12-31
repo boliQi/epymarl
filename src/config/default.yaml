@@ -20,12 +20,12 @@ buffer_cpu_only: True # If true we won't keep all of the replay buffer in vram
 
 # --- Logging options ---
 use_tensorboard: False # Log results to tensorboard
-use_wandb: False # Log results to W&B
+use_wandb: True # Log results to W&B
 wandb_team: null # W&B team name
 wandb_project: null # W&B project name
-wandb_mode: "offline" # W&B mode (online/offline)
+wandb_mode: "online" # W&B mode (online/offline)
 wandb_save_model: False # Save models to W&B (only done if use_wandb is True and save_model is True)
-save_model: False # Save the models to disk
+save_model: True # Save the models to disk
 save_model_interval: 50000 # Save models after this many timesteps
 checkpoint_path: "" # Load a checkpoint from this path
 evaluate: False # Evaluate model for test_nepisode episodes and quit (no training)
@@ -54,3 +54,10 @@ obs_last_action: True # Include the agent's last action (one_hot) in the observa
 repeat_id: 1
 label: "default_label"
 hypergroup: null
+
+# --- LLM Role Assignment Config ---
+use_llm_role: False        # 是否开启 LLM 角色分配
+role_update_interval: 30   # 角色更新频率
+role_encoding_dim: 4       # 角色编码维度
+llm_api_key: ""            # LLM API Key
+# ----------------------------------

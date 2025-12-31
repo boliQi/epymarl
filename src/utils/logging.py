@@ -33,9 +33,9 @@ class Logger:
     def setup_wandb(self, config, team_name, project_name, mode):
         import wandb
 
-        assert (
-            team_name is not None and project_name is not None
-        ), "W&B logging requires specification of both `wandb_team` and `wandb_project`."
+        # assert (
+        #     team_name is not None and project_name is not None
+        # ), "W&B logging requires specification of both `wandb_team` and `wandb_project`."
         assert (
             mode in ["offline", "online"]
         ), f"Invalid value for `wandb_mode`. Received {mode} but only 'online' and 'offline' are supported."
@@ -57,7 +57,7 @@ class Logger:
             ).encode("utf8")
         ).hexdigest()[-10:]
 
-        group_name = "_".join([alg_name, env_name, self.config_hash])
+        group_name = "_".join([alg_name, env_name, "v_0"])
 
         self.wandb = wandb.init(
             entity=team_name,

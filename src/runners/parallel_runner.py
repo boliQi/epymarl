@@ -6,6 +6,9 @@ import numpy as np
 from components.episode_buffer import EpisodeBatch
 from envs import REGISTRY as env_REGISTRY
 from envs import register_smac, register_smacv2
+from role_assign.role_manager import RoleManager
+import os
+
 
 
 # Based (very) heavily on SubprocVecEnv from OpenAI Baselines
@@ -15,6 +18,8 @@ class ParallelRunner:
         self.args = args
         self.logger = logger
         self.batch_size = self.args.batch_size_run
+
+        self.role_manager = None
 
         # Make subprocesses for the envs
         self.parent_conns, self.worker_conns = zip(
@@ -49,6 +54,25 @@ class ParallelRunner:
         self.parent_conns[0].send(("get_env_info", None))
         self.env_info = self.parent_conns[0].recv()
         self.episode_limit = self.env_info["episode_limit"]
+
+        if RoleManager and getattr(args, "use_llm_role", False):
+            n_agents = self.env_info["n_agents"]
+            # 现在可以安全获取 n_enemies
+            n_enemies = self.env_info.get("n_enemies", n_agents)
+            
+            log_file = "llm_interaction_log.jsonl"
+            if hasattr(args, "local_results_path"):
+                log_file = os.path.join(args.local_results_path, log_file)
+
+            self.role_manager = RoleManager(
+                n_agents=n_agents,
+                n_enemies=n_enemies,
+                update_interval=getattr(args, "role_update_interval", 50),
+                api_key=getattr(args, "llm_api_key", None),
+                encoding_dim=getattr(args, "role_encoding_dim", 4),
+                log_file=log_file
+            )
+
 
         self.t = 0
 
@@ -95,11 +119,24 @@ class ParallelRunner:
 
         pre_transition_data = {"state": [], "avail_actions": [], "obs": []}
         # Get the obs, state and avail_actions back
-        for parent_conn in self.parent_conns:
+        for idx, parent_conn in enumerate(self.parent_conns):
             data = parent_conn.recv()
             pre_transition_data["state"].append(data["state"])
             pre_transition_data["avail_actions"].append(data["avail_actions"])
-            pre_transition_data["obs"].append(data["obs"])
+             # === [修改] 处理初始观测 (t=0) ===
+            obs = data["obs"]
+            # [新增] 获取 global_state
+            state = data["state"]
+            if self.role_manager:
+                # 传入 env_id=idx，确保不同环境状态隔离
+                self.role_manager.update_roles(0, obs_list=obs, global_state=state, env_id=idx)
+                encodings = self.role_manager.get_all_encodings(env_id=idx)
+                obs = [np.concatenate([o, e]) for o, e in zip(obs, encodings)]
+            
+            pre_transition_data["obs"].append(obs)
+            # ===============================
+             # 更新rolemanager的状态
+            self.role_manager.env_last_update_step[idx] = 0 # Force role update at first step
 
         self.batch.update(pre_transition_data, ts=0)
 
@@ -160,6 +197,7 @@ class ParallelRunner:
             ]
             all_terminated = all(terminated)
             if all_terminated:
+                self.role_manager.last_update_step = - self.role_manager.update_interval  # Force role update next reset
                 break
 
             # Post step data we will insert for the current timestep
@@ -192,7 +230,18 @@ class ParallelRunner:
                     # Data for the next timestep needed to select an action
                     pre_transition_data["state"].append(data["state"])
                     pre_transition_data["avail_actions"].append(data["avail_actions"])
-                    pre_transition_data["obs"].append(data["obs"])
+                     # === [修改] 处理下一步观测 (t+1) ===
+                    obs = data["obs"]
+                    # [新增] 获取 global_state
+                    state = data["state"]
+                    if self.role_manager:
+                        # 注意：这里是获取下一步的 obs，所以时间步应该是 self.t + 1
+                        # 传入 env_id=idx
+                        self.role_manager.update_roles(self.t + 1, obs_list=obs, global_state=state, env_id=idx)
+                        encodings = self.role_manager.get_all_encodings(env_id=idx)
+                        obs = [np.concatenate([o, e]) for o, e in zip(obs, encodings)]
+                    
+                    pre_transition_data["obs"].append(obs)
 
             # Add post_transiton data into the batch
             self.batch.update(
@@ -212,6 +261,7 @@ class ParallelRunner:
 
         if not test_mode:
             self.t_env += self.env_steps_this_run
+            self.role_manager.env_step += self.env_steps_this_run
 
         # Get stats back for each env
         for parent_conn in self.parent_conns:
@@ -325,7 +375,12 @@ def env_worker(remote, env_fn):
             remote.close()
             break
         elif cmd == "get_env_info":
-            remote.send(env.get_env_info())
+             # [修改] 获取 info 并手动注入 n_enemies
+            info = env.get_env_info()
+            if "n_enemies" not in info:
+                # 尝试从 env 对象属性获取，如果没有则默认设为 n_agents
+                info["n_enemies"] = getattr(env, "n_enemies", info["n_agents"])
+            remote.send(info)
         elif cmd == "get_stats":
             remote.send(env.get_stats())
         elif cmd == "render":
